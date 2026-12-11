@@ -22,11 +22,13 @@ android {
     namespace = "com.andebugulin.awareen"
     compileSdk = 36
     defaultConfig {
-        applicationId = "com.andebugulin.awareen2"
+        // The official Awareen on Google Play is com.andebugulin.awareen2; this fork (Awareen+) has its own
+        // id so both can be installed side by side, each with its own data.
+        applicationId = "com.andebugulin.awareen2.plus"
         minSdk = 26
         targetSdk = 36
-        versionCode = 41
-        versionName = "1.39"
+        versionCode = 42
+        versionName = "1.40"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
