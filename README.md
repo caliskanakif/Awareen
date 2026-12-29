@@ -21,7 +21,7 @@
   <img src="docs/screenshots/analytics.webp" width="30%" alt="Analytics with the Your day chart">
 </p>
 
-No blocking, no nagging. Awareen (awareness plus screen) shows you the number and trusts you with it. No ads, no account, and no internet permission, so your screen time never leaves your phone.
+No blocking, no nagging. Awareen (awareness plus screen) shows you the number and trusts you with it. No ads and no account. This fork, Awareen+, only goes online if you connect it to your own All in One server; until then your screen time never leaves your phone.
 
 ## Features
 

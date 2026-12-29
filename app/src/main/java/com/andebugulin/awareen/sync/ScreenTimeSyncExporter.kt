@@ -21,18 +21,20 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * Optional export of the daily screen-time history into a folder the user picks
- * (Storage Access Framework). One small JSON file per day, schema v1:
+ * Optional sync of the daily screen-time history, to the user's own All in One server
+ * ([ServerSync]), to a folder, or both. Off until one of them is set up.
+ *
+ * The folder way (Storage Access Framework) writes one small JSON file per day, schema v1:
  *
  *     <folder>/<deviceId>/device.json
  *     <folder>/<deviceId>/yyyy-MM-dd.json
  *
  * Point the folder at a location that a sync app uploads to Google Drive.
- * Awareen itself needs no network permission and no Google login.
+ * The server gets the same records.
  *
  * Purely additive: reads through [ScreenTimeRepository] and never writes to Awareen's own storage.
- * Disabled until the user chooses a folder. Day files are whole-day snapshots, so exporting the
- * same day twice can never double count.
+ * Days are whole-day snapshots, so sending the same day twice can never double count. What each
+ * target has confirmed is remembered per day, so a day that didn't get through is sent again.
  */
 object ScreenTimeSyncExporter {
 
@@ -43,6 +45,10 @@ object ScreenTimeSyncExporter {
     private const val KEY_STATUS = "last_status"
     private const val KEY_LAST_PREFIX = "last_seconds_"
     private const val KEY_DOC_PREFIX = "doc_uri_"
+    private const val KEY_SERVER = "server_url"
+    private const val KEY_SERVER_TOKEN = "server_token"
+    private const val KEY_SERVER_PREFIX = "server_has_"
+    private const val SERVER_BATCH = 50
     private const val LISTING_WAIT_MS = 15_000L
     private const val SCHEMA = 1
     private const val EXPORT_FORMAT = 3L   // bump to re-export every day once (3: days run reset to reset)
@@ -55,7 +61,21 @@ object ScreenTimeSyncExporter {
     private fun prefs(c: Context) = c.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
 
     fun treeUri(c: Context): Uri? = prefs(c).getString(KEY_TREE, null)?.let(Uri::parse)
-    fun isEnabled(c: Context) = treeUri(c) != null
+    fun isEnabled(c: Context) = treeUri(c) != null || server(c) != null
+
+    fun server(c: Context): ServerSync.Connection? =
+        ServerSync.fromLink(prefs(c).getString(KEY_SERVER, null), prefs(c).getString(KEY_SERVER_TOKEN, null))
+
+    /** Null disconnects. Connecting sends the whole history, so it also repairs a server that lost days. */
+    @Synchronized
+    fun setServer(c: Context, connection: ServerSync.Connection?) {
+        val p = prefs(c)
+        p.edit().apply {
+            p.all.keys.filter { it.startsWith(KEY_SERVER_PREFIX) }.forEach { remove(it) }
+            if (connection == null) { remove(KEY_SERVER); remove(KEY_SERVER_TOKEN) }
+            else { putString(KEY_SERVER, connection.server); putString(KEY_SERVER_TOKEN, connection.token) }
+        }.apply()
+    }
     fun status(c: Context): String = prefs(c).getString(KEY_STATUS, "Not synced yet") ?: ""
 
     fun deviceId(c: Context): String {
@@ -100,47 +120,81 @@ object ScreenTimeSyncExporter {
     @Synchronized
     fun exportNow(context: Context): String {
         val app = context.applicationContext
-        val result = try {
-            val tree = treeUri(app) ?: return "Sync is off"
-            val root = DocumentFile.fromTreeUri(app, tree)
-            if (root == null || !root.canWrite()) throw IllegalStateException("Folder not writable - choose it again")
-            val dir = child(app, root, deviceId(app)) ?: throw IllegalStateException("Cannot create device folder")
-            val files = DirIndex(app, dir)
-            files.write("device.json", deviceJson(app).toString(2))
-
-            val repo = ScreenTimeRepository(app)
-            val appUsage = AppUsageRepository(app)
-            appUsage.recordRecentDays()   // no-op without usage access
-            val settings = SettingsRepository(app)
-            val resetHour = settings.getResetHour()
-            val resetTime = "%02d:%02d".format(resetHour, settings.getResetMinute())
-            val p = prefs(app)
-            var written = 0
-            // Days run from the reset time to the reset time, like the counter (see TrackingDay).
-            for (date in repo.getTrackingDayCandidates()) {
-                val dateKey = AnalyticsKeys.analyticsDateKey(date)
-                val hourly = repo.getTrackingDayHours(date, resetHour)
-                val seconds = repo.getTrackingDayTotal(date, resetHour)
-                val apps = appUsage.getAppUsage(dateKey)
-                val sig = (((EXPORT_FORMAT * 31 + seconds.toLong()) * 31 + hourly.hashCode()) * 31 +
-                    apps.hashCode()) * 31 + resetTime.hashCode()
-                val last = p.getLong(KEY_LAST_PREFIX + dateKey, -1L)
-                if (last == sig) continue   // unchanged since last export
-                // An empty day is only written to correct a file exported earlier (e.g. by calendar day).
-                if (seconds <= 0 && last == -1L) continue
-                val appsByName = linkedMapOf<String, Int>()
-                // Two packages can share a label; the schema keys by name, so sum them.
-                apps.forEach { (pkg, s) -> appUsage.appLabel(pkg).let { appsByName[it] = (appsByName[it] ?: 0) + s } }
-                files.write("$date.json", dayJson(app, date, resetTime, seconds, hourly, appsByName).toString(2))
-                p.edit().putLong(KEY_LAST_PREFIX + dateKey, sig).apply()
-                written++
-            }
-            "Last sync ${java.text.DateFormat.getTimeInstance(java.text.DateFormat.SHORT).format(java.util.Date())}: $written day file(s) written"
-        } catch (e: Exception) {
-            "Sync failed (will retry): ${e.message}"
-        }
+        if (!isEnabled(app)) return "Sync is off"
+        // The server first: Google Drive can keep the folder waiting for a long time.
+        val result = listOfNotNull(
+            server(app)?.let { target("Server") { sendToServer(app, it) } },
+            treeUri(app)?.let { target("Folder") { writeToFolder(app, it) } },
+        ).joinToString("\n")
         prefs(app).edit().putString(KEY_STATUS, result).apply()
         return result
+    }
+
+    private fun target(name: String, send: () -> Int): String {
+        val time = java.text.DateFormat.getTimeInstance(java.text.DateFormat.SHORT).format(java.util.Date())
+        return try {
+            val days = send()
+            "$name: synced at $time" + if (days > 0) ", $days day(s) sent" else ""
+        } catch (e: Exception) {
+            "$name: failed at $time, will retry. ${e.message}"
+        }
+    }
+
+    internal fun sendToServer(app: Context, connection: ServerSync.Connection): Int {
+        val changed = changedDays(app, KEY_SERVER_PREFIX)
+        // Without changes the device record alone still tells the server that this device is alive.
+        for (batch in changed.chunked(SERVER_BATCH).ifEmpty { listOf(emptyList()) }) {
+            ServerSync.send(connection, listOf(deviceJson(app)) + batch.map { it.record })
+            prefs(app).edit().apply { batch.forEach { putLong(KEY_SERVER_PREFIX + it.dateKey, it.sig) } }.apply()
+        }
+        return changed.size
+    }
+
+    private fun writeToFolder(app: Context, tree: Uri): Int {
+        val root = DocumentFile.fromTreeUri(app, tree)
+        if (root == null || !root.canWrite()) throw IllegalStateException("Folder not writable - choose it again")
+        val dir = child(app, root, deviceId(app)) ?: throw IllegalStateException("Cannot create device folder")
+        val files = DirIndex(app, dir)
+        files.write("device.json", deviceJson(app).toString(2))
+
+        val changed = changedDays(app, KEY_LAST_PREFIX)
+        for (day in changed) {
+            files.write("${day.date}.json", day.record.toString(2))
+            prefs(app).edit().putLong(KEY_LAST_PREFIX + day.dateKey, day.sig).apply()
+        }
+        return changed.size
+    }
+
+    private class Day(val date: LocalDate, val dateKey: String, val sig: Long, val record: JSONObject)
+
+    /** The days whose content differs from what the target with this [prefix] has confirmed. */
+    private fun changedDays(app: Context, prefix: String): List<Day> {
+        val repo = ScreenTimeRepository(app)
+        val appUsage = AppUsageRepository(app)
+        appUsage.recordRecentDays()   // no-op without usage access
+        val settings = SettingsRepository(app)
+        val resetHour = settings.getResetHour()
+        val resetTime = "%02d:%02d".format(resetHour, settings.getResetMinute())
+        val p = prefs(app)
+        val changed = mutableListOf<Day>()
+        // Days run from the reset time to the reset time, like the counter (see TrackingDay).
+        for (date in repo.getTrackingDayCandidates()) {
+            val dateKey = AnalyticsKeys.analyticsDateKey(date)
+            val hourly = repo.getTrackingDayHours(date, resetHour)
+            val seconds = repo.getTrackingDayTotal(date, resetHour)
+            val apps = appUsage.getAppUsage(dateKey)
+            val sig = (((EXPORT_FORMAT * 31 + seconds.toLong()) * 31 + hourly.hashCode()) * 31 +
+                apps.hashCode()) * 31 + resetTime.hashCode()
+            val last = p.getLong(prefix + dateKey, -1L)
+            if (last == sig) continue   // unchanged since then
+            // An empty day is only sent to correct one that was sent earlier (e.g. by calendar day).
+            if (seconds <= 0 && last == -1L) continue
+            val appsByName = linkedMapOf<String, Int>()
+            // Two packages can share a label; the schema keys by name, so sum them.
+            apps.forEach { (pkg, s) -> appUsage.appLabel(pkg).let { appsByName[it] = (appsByName[it] ?: 0) + s } }
+            changed += Day(date, dateKey, sig, dayJson(app, date, resetTime, seconds, hourly, appsByName))
+        }
+        return changed
     }
 
     // ---------------------------------------------------------------- format

@@ -27,8 +27,8 @@ android {
         applicationId = "com.andebugulin.awareen2.plus"
         minSdk = 26
         targetSdk = 36
-        versionCode = 42
-        versionName = "1.40"
+        versionCode = 43
+        versionName = "1.41"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
@@ -85,6 +85,7 @@ dependencies {
     implementation("androidx.documentfile:documentfile:1.1.0")
     testImplementation(libs.junit)
     testImplementation(libs.robolectric)
+    testImplementation("com.squareup.okhttp3:mockwebserver:4.12.0")
     testImplementation(libs.androidx.test.core)
 
     androidTestImplementation(libs.androidx.junit)
